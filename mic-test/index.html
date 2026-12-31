@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>EQ Tool: microphone test</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f5; --card:#fff; --ink:#16201c; --soft:#56635d; --line:#d5dbd7; --go:#0b6b4f; --goink:#fff; --bad:#a8321f; --unsure:#7a5a00; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#101513; --card:#1a211e; --ink:#eaf0ed; --soft:#a3b0aa; --line:#323c37; --go:#5fd0a8; --goink:#06231a; --bad:#ff9b88; --unsure:#ecc463; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:17px/1.45 -apple-system, system-ui, sans-serif; }
+  main { max-width:34rem; margin:0 auto; padding:1.5rem 1rem 4rem; }
+  h1 { font-size:1.6rem; line-height:1.2; margin:0 0 .4rem; }
+  h2 { font-size:1.1rem; margin:0 0 .3rem; }
+  p { margin:.4rem 0; } .soft { color:var(--soft); }
+  section { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:1rem; margin-top:1rem; }
+  button, .btn { display:flex; align-items:center; justify-content:center; width:100%; min-height:52px; margin-top:.8rem; padding:.7rem 1rem; border-radius:12px; border:1px solid var(--go); background:var(--go); color:var(--goink); font-family:inherit; font-size:1.05rem; font-weight:600; line-height:1.4; text-align:center; text-decoration:none; }
+  .second { background:transparent; color:var(--go); }
+  button:focus-visible, .btn:focus-visible { outline:3px solid var(--ink); outline-offset:2px; }
+  audio { width:100%; margin-top:.8rem; }
+  meter { width:100%; height:1.4rem; }
+  .bad { color:var(--bad); } .unsure { color:var(--unsure); } .good { color:var(--go); }
+  li { margin:.6rem 0; } ul { padding:0; list-style:none; }
+  textarea { width:100%; height:9rem; margin-top:.8rem; font:13px/1.4 ui-monospace, monospace; background:var(--bg); color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:.5rem; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Microphone test</h1>
+  <p class="soft">Checks whether Safari gives EQ Tool the real sound from your iPhone. You need a second device to play the test track.</p>
+
+  <section>
+    <h2>On the other device: play the track</h2>
+    <p>Open this same page there, set a normal listening volume, and wait. It lasts 27 seconds and includes hiss and a rising tone.</p>
+    <audio controls preload="none" src="test-track.wav"></audio>
+    <a class="btn second" href="test-track.wav" download>Download for a USB stick</a>
+  </section>
+
+  <section>
+    <h2>On your iPhone: listen</h2>
+    <p id="help">Turn off Bluetooth on the iPhone first. Tap Start listening, then press play on the other device.</p>
+    <div id="live" hidden>
+      <p><strong id="clock">Listening: 0 s</strong></p>
+      <meter id="meter" min="-70" max="0" value="-70" aria-label="Microphone level"></meter>
+      <p>Tap Finish after the second chirp.</p>
+    </div>
+    <button id="go">Start listening</button>
+    <p id="error" class="bad" role="alert"></p>
+  </section>
+
+  <section id="result" hidden>
+    <h2>Results</h2>
+    <ul id="list"></ul>
+    <p>Copy the details and paste them to Claude.</p>
+    <button id="copy">Copy details</button>
+    <textarea id="details" readonly aria-label="Test details"></textarea>
+  </section>
+  <p class="soft">The recording stays on your phone and is discarded when you close the page.</p>
+</main>
+<script type="module">
+import { analyse, verdicts, BANDS, T } from './signal.js';
+const $ = (id) => document.getElementById(id);
+const MAX_SECONDS = 75;
+let session = null, busy = false;
+
+const TEXT = {
+  noise: { good: 'Steady sound stays steady.', bad: 'Safari is fading out steady sound.', unsure: 'Could not check steady sound: too quiet.' },
+  gain: { good: 'Loud and quiet are recorded faithfully.', bad: 'Safari is changing the volume by itself.', unsure: 'Could not check loudness: too quiet or too loud.' },
+  treble: { good: 'High treble is getting through.', bad: 'High treble is missing. This could be Safari or the speaker.', unsure: 'Could not check treble: too quiet.' },
+};
+
+async function start() {
+  $('error').textContent = '';
+  $('result').hidden = true;
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser cannot use the microphone here. Open the page in Safari.');
+  const ctx = new AudioContext();
+  let stream;
+  try {
+    const resumed = ctx.resume();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    await resumed;
+    await ctx.audioWorklet.addModule('recorder-worklet.js');
+  } catch (e) {
+    stream?.getTracks().forEach((t) => t.stop());
+    ctx.close();
+    throw e;
+  }
+  const chunks = [];
+  const node = new AudioWorkletNode(ctx, 'recorder', { numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit' });
+  let count = 0;
+  node.port.onmessage = ({ data }) => {
+    chunks.push(data); count += data.length;
+    if (chunks.length % 16) return;
+    let s = 0; for (const v of data) s += v * v;
+    $('meter').value = 10 * Math.log10(s / data.length + 1e-9);
+    const sec = Math.floor(count / ctx.sampleRate);
+    $('clock').textContent = `Listening: ${sec} s`;
+    if (sec >= MAX_SECONDS && session) finish();
+  };
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.connect(ctx.destination); // the recorder outputs silence; this keeps it running
+  const track = stream.getAudioTracks()[0];
+  let mics = [];
+  try { mics = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput').map((d) => d.label); } catch {}
+  let lock = null;
+  try { lock = await navigator.wakeLock?.request('screen'); } catch {}
+  session = { ctx, stream, chunks, lock, info: { mic: track.label, mics, settings: track.getSettings() } };
+  $('live').hidden = false;
+  $('go').textContent = 'Finish';
+}
+
+async function finish() {
+  const s = session; session = null;
+  s.stream.getTracks().forEach((t) => t.stop());
+  s.lock?.release().catch(() => {});
+  const sr = s.ctx.sampleRate;
+  await s.ctx.close();
+  $('live').hidden = true;
+  $('go').disabled = true;
+  $('go').textContent = 'Working…';
+  await new Promise((r) => setTimeout(r, 50));
+  try {
+    const rec = new Float32Array(s.chunks.reduce((n, c) => n + c.length, 0));
+    let o = 0; for (const c of s.chunks) { rec.set(c, o); o += c.length; }
+    const r = analyse(rec, sr);
+    if (!r.ok) {
+      $('error').textContent = `I couldn't hear the whole track. Move closer or turn it up, and keep listening for all ${T.end} seconds.`;
+      return;
+    }
+    show(r, sr, rec.length, s.info);
+  } finally {
+    $('go').disabled = false;
+    $('go').textContent = 'Start listening';
+  }
+}
+
+function show(r, sr, samples, info) {
+  const v = verdicts(r), words = { good: 'Good: ', bad: 'Problem: ', unsure: 'Not sure: ' };
+  $('list').replaceChildren(...Object.keys(TEXT).map((k) => {
+    const li = document.createElement('li'), b = document.createElement('strong');
+    b.className = v[k]; b.textContent = words[v[k]];
+    li.append(b, TEXT[k][v[k]]);
+    return li;
+  }));
+  const f = (a) => a.map((x) => x.toFixed(1)).join(' ');
+  $('details').value = [
+    'EQ Tool mic test v1',
+    `verdicts ${JSON.stringify(v)}`,
+    `browser ${navigator.userAgent}`,
+    `mic "${info.mic}" of ${JSON.stringify(info.mics)}`,
+    `settings ${JSON.stringify({ ...info.settings, deviceId: undefined, groupId: undefined })}`,
+    `rate ${sr}, seconds ${(samples / sr).toFixed(1)}, match ${r.score.toFixed(2)}, drift ${r.driftPpm.toFixed(0)} ppm`,
+    `peak ${r.peak.toFixed(3)}, quiet ${r.quietDb.toFixed(1)} dB`,
+    `steady ${f(r.steady)}`,
+    `steps ${f(r.steps)} (snr ${f(r.stepSnr)})`,
+    'Hz: response dB / snr dB',
+    ...BANDS.map((b, i) => `${b}: ${r.response[i].toFixed(1)} / ${r.snr[i].toFixed(0)}`),
+  ].join('\n');
+  $('result').hidden = false;
+  $('result').scrollIntoView({ behavior: 'smooth' });
+}
+
+$('go').onclick = async () => {
+  if (busy) return;
+  busy = true;
+  try { await (session ? finish() : start()); }
+  catch (e) {
+    $('error').textContent = e.name === 'NotAllowedError'
+      ? 'Microphone access was blocked. Allow it for this site in Safari, then try again.'
+      : `Something went wrong: ${e.message}`;
+  } finally { busy = false; }
+};
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('details').value); $('copy').textContent = 'Copied'; }
+  catch { $('details').select(); $('copy').textContent = 'Select the text below and copy it'; }
+};
+</script>
+</body>
+</html>
